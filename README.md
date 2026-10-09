@@ -12,11 +12,15 @@ This is a personal project. No support is guaranteed.
 
 ## Install
 
-1. **Get scrcpy (required, for Android).** Download the Windows zip from the [scrcpy releases page](https://github.com/Genymobile/scrcpy/releases) and unzip it into this folder, or anywhere on your `PATH`.
-2. **Build.** Double-click `build.cmd`. It compiles `DemoStage.cs` with the C# compiler that ships with Windows, so there is nothing else to install.
-3. **Run.** `build.cmd` starts `DemoStage.exe` when it finishes. After that, run `DemoStage.exe` directly.
+1. **Download DemoStage.** Get `DemoStage-1.0.zip` from the [latest release](https://github.com/GitGibbs123/DemoStage/releases/latest) and unzip it anywhere, such as Documents.
+2. **Get scrcpy (required, for Android).** Download the Windows zip from the [scrcpy releases page](https://github.com/Genymobile/scrcpy/releases) and unzip it into the DemoStage folder, or anywhere on your `PATH`.
+3. **Run `DemoStage.exe`.** The exe is not code-signed, so the first time Windows may show "Windows protected your PC". Click **More info**, then **Run anyway**.
 
 On launch DemoStage looks for scrcpy in its own folder, then on `PATH`. If it is missing, the launcher says so and links to the download page.
+
+### Build from source
+
+There is nothing to install. Clone the repo and double-click `build.cmd`: it compiles `DemoStage.cs` with the C# compiler that ships with Windows and starts `DemoStage.exe`.
 
 ### iPhone (optional)
 
