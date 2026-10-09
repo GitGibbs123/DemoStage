@@ -1,0 +1,22 @@
+# Build output and logs
+*.exe
+*.pdb
+DemoStage-log*.txt
+*.zip
+
+# Third-party tools: install them yourself, never commit them
+scrcpy*/
+uxplay*/
+UxPlay*/
+
+# Your own logos and backgrounds (the fictional ones in samples/ are kept)
+logos/
+my-logos/
+backgrounds/
+
+# Local config
+settings.ini
+*.local.ini
+presets/
+assets/
+.claude/
