@@ -201,6 +201,22 @@ namespace DemoStage
             else SetWindowLong32(child, GWL_HWNDPARENT, owner.ToInt32());
         }
 
+        // Drawing a see-through window (touch marks over the phone).
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SIZE { public int cx, cy; }
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        public struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
+        [DllImport("user32.dll", SetLastError = true)] public static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize, IntPtr hdcSrc, ref POINT pprSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
+        [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+        [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr hDC);
+        [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hdc);
+        [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
+        [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
+        [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+        [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
+        [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+
         public static void EnableDpiAwareness()
         {
             try { SetProcessDpiAwareness(2); return; } catch { }
@@ -258,7 +274,7 @@ namespace DemoStage
         public int Shape = 0;                                    // 0 iPhone portrait, 1 iPhone landscape, 2 match the window
         public bool HideTitle = true;
         public bool StayAwake = true;
-        public bool ShowTouches = false;
+        public int Touches = 0;                                  // 0 off, 1 Android's own small dots, 2 big marks drawn by DemoStage
         public bool AutoReconnect = true;
         public bool Record = false;
         public string ReceiverPath = "";                         // where the AirPlay receiver app lives, learned when it is seen running
@@ -302,7 +318,7 @@ namespace DemoStage
                 o.Add("Shape=" + Shape);
                 o.Add("HideTitle=" + (HideTitle ? "1" : "0"));
                 o.Add("StayAwake=" + (StayAwake ? "1" : "0"));
-                o.Add("ShowTouches=" + (ShowTouches ? "1" : "0"));
+                o.Add("Touches=" + Touches);
                 o.Add("AutoReconnect=" + (AutoReconnect ? "1" : "0"));
                 o.Add("Record=" + (Record ? "1" : "0"));
                 o.Add("Simple=" + (Simple ? "1" : "0"));
@@ -360,7 +376,8 @@ namespace DemoStage
                         case "Shape": Shape = ToInt(v, 0, 0, 2); break;
                         case "HideTitle": HideTitle = v == "1"; break;
                         case "StayAwake": StayAwake = v == "1"; break;
-                        case "ShowTouches": ShowTouches = v == "1"; break;
+                        case "ShowTouches": Touches = v == "1" ? 1 : 0; break;   // before 1.1: on/off for Android's dots
+                        case "Touches": Touches = ToInt(v, 0, 0, 2); break;
                         case "AutoReconnect": AutoReconnect = v == "1"; break;
                         case "Record": Record = v == "1"; break;
                         case "Simple": Simple = v == "1"; break;
@@ -888,6 +905,18 @@ namespace DemoStage
     // Checks the phone connection before a demo. Returns true when everything is ready.
     static class Preflight
     {
+        // adb that came with scrcpy, else the one on PATH.
+        public static string AdbPath(string scrcpyPath)
+        {
+            try
+            {
+                string adb = Path.Combine(Path.GetDirectoryName(scrcpyPath), "adb.exe");
+                if (File.Exists(adb)) return adb;
+            }
+            catch { }
+            return "adb";
+        }
+
         static string Run(string exe, string args, int ms)
         {
             try
@@ -937,8 +966,7 @@ namespace DemoStage
             }
             else { o.Add("FIX   scrcpy did not start."); ok = false; }
 
-            string adb = Path.Combine(Path.GetDirectoryName(scrcpyPath), "adb.exe");
-            if (!File.Exists(adb)) adb = "adb";
+            string adb = AdbPath(scrcpyPath);
             string list = Run(adb, "devices -l", 12000);
             if (list == null)
             {
@@ -1094,6 +1122,399 @@ namespace DemoStage
                 p.AddEllipse(0, 0, r.Width, r.Height);
                 Region = new Region(p);
             }
+        }
+    }
+
+    // Reads finger touches straight from the phone's touch screen (adb shell getevent), so the stage
+    // can draw them big enough to see on a projector. Runs on its own threads; the stage collects
+    // what it found with Take(). Coordinates are 0..1 in the touch panel's own (upright) orientation.
+    class TouchFeed
+    {
+        public struct Touch { public int Slot; public float X, Y; public bool Down; }
+
+        readonly string adb, prefix;
+        readonly object gate = new object();
+        List<Touch> pending = new List<Touch>();
+        Process proc;
+        volatile bool stopped;
+        public volatile int Orientation;          // 0 upright, 1 turned left, 2 upside down, 3 turned right
+        public volatile bool PanelLandscape;      // the touch panel's own long side is horizontal (tablets)
+        public volatile bool Running;             // a touch screen was found and is being read
+
+        public TouchFeed(string adbPath, string serial)
+        {
+            adb = adbPath;
+            prefix = serial.Length > 0 ? "-s " + serial + " " : "";
+        }
+
+        // Runs adb and returns what it printed, or null. Waits for the end of the output, not only for adb to exit,
+        // but never longer than a moment more: a newly started adb server can hold the pipe open.
+        public static string Capture(string exe, string args, int ms)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = exe;
+                psi.Arguments = args;
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                try { psi.WorkingDirectory = Path.GetDirectoryName(exe); } catch { }
+                StringBuilder sb = new StringBuilder();
+                using (System.Threading.ManualResetEvent done = new System.Threading.ManualResetEvent(false))
+                using (Process p = new Process())
+                {
+                    p.StartInfo = psi;
+                    p.OutputDataReceived += delegate(object o, DataReceivedEventArgs e)
+                    {
+                        if (e.Data == null) { try { done.Set(); } catch { } }
+                        else lock (sb) sb.AppendLine(e.Data);
+                    };
+                    p.ErrorDataReceived += delegate { };
+                    p.Start();
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
+                    if (!p.WaitForExit(ms)) { try { p.Kill(); } catch { } return null; }
+                    done.WaitOne(1500);
+                }
+                lock (sb) return sb.ToString();
+            }
+            catch { return null; }
+        }
+
+        public void Start()
+        {
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate { try { Read(); } catch (Exception ex) { Program.Log("taps: " + ex.Message); } });
+            QueryOrientation();
+        }
+
+        public void Stop()
+        {
+            stopped = true;
+            Running = false;
+            Process p = proc;
+            proc = null;
+            if (p != null) System.Threading.ThreadPool.QueueUserWorkItem(delegate { try { if (!p.HasExited) p.Kill(); } catch { } try { p.Dispose(); } catch { } });
+        }
+
+        public List<Touch> Take()
+        {
+            lock (gate)
+            {
+                if (pending.Count == 0) return null;
+                List<Touch> t = pending;
+                pending = new List<Touch>();
+                return t;
+            }
+        }
+
+        // Asks the phone which way its screen is turned. Called at start and whenever the picture rotates.
+        public void QueryOrientation()
+        {
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                string o = Capture(adb, prefix + "shell dumpsys input", 8000);
+                if (o == null || stopped) return;
+                // Android 9 and later: "Viewport INTERNAL: displayId=0, ... orientation=1, ...". Older: "SurfaceOrientation: 1".
+                System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(o, @"Viewport INTERNAL:[^\n]*?orientation=(\d)");
+                if (!m.Success) m = System.Text.RegularExpressions.Regex.Match(o, @"SurfaceOrientation:\s*(\d)");
+                if (m.Success) Orientation = int.Parse(m.Groups[1].Value) & 3;
+            });
+        }
+
+        // Finds the touch screen and its coordinate range, then follows its events.
+        void Read()
+        {
+            string info = Capture(adb, prefix + "shell getevent -lp", 10000);
+            if (info == null || stopped) { Program.Log("taps: getevent -lp gave nothing"); return; }
+            string dev = "", best = "", name = "", bestName = "";
+            int minX = 0, maxX = 0, minY = 0, maxY = 0, bx0 = 0, bx1 = 0, by0 = 0, by1 = 0;
+            bool hasX = false, hasY = false;
+            System.Text.RegularExpressions.Regex abs = new System.Text.RegularExpressions.Regex(@"ABS_MT_POSITION_([XY])\S*\s*:\s*value\s*-?\d+,\s*min\s*(-?\d+),\s*max\s*(-?\d+)");
+            MethodInvoker close = delegate
+            {
+                // Prefer a device that says it is a touch screen; otherwise take the first with X and Y.
+                if (dev.Length > 0 && hasX && hasY && maxX > minX && maxY > minY
+                    && (best.Length == 0 || (bestName.IndexOf("touch", StringComparison.OrdinalIgnoreCase) < 0 && name.IndexOf("touch", StringComparison.OrdinalIgnoreCase) >= 0)))
+                {
+                    best = dev; bestName = name; bx0 = minX; bx1 = maxX; by0 = minY; by1 = maxY;
+                }
+            };
+            foreach (string raw in info.Split('\n'))
+            {
+                string line = raw.Trim();
+                if (line.StartsWith("add device"))
+                {
+                    close();
+                    int c = line.IndexOf(": ");
+                    dev = c > 0 ? line.Substring(c + 2).Trim() : "";
+                    name = ""; hasX = hasY = false;
+                    continue;
+                }
+                if (line.StartsWith("name:")) { name = line.Substring(5).Trim().Trim('"'); continue; }
+                System.Text.RegularExpressions.Match m = abs.Match(line);
+                if (!m.Success) continue;
+                int lo = int.Parse(m.Groups[2].Value), hi = int.Parse(m.Groups[3].Value);
+                if (m.Groups[1].Value == "X") { hasX = true; minX = lo; maxX = hi; }
+                else { hasY = true; minY = lo; maxY = hi; }
+            }
+            close();
+            if (best.Length == 0) { Program.Log("taps: no touch screen found"); return; }
+            Program.Log("taps: reading " + best + " \"" + bestName + "\" x " + bx0 + ".." + bx1 + " y " + by0 + ".." + by1);
+            PanelLandscape = (bx1 - bx0) > (by1 - by0);
+
+            // -tt gives getevent a terminal, so it sends each line at once instead of in 4 KB batches.
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = adb;
+            psi.Arguments = prefix + "shell -t -t getevent -l " + best;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.RedirectStandardInput = true;
+            try { psi.WorkingDirectory = Path.GetDirectoryName(adb); } catch { }
+            Process p = new Process();
+            p.StartInfo = psi;
+            p.ErrorDataReceived += delegate { };
+            p.Start();
+            Native.KillWithMe(p);
+            p.BeginErrorReadLine();
+            proc = p;
+            if (stopped) { Stop(); return; }
+            Running = true;
+
+            // Multi-touch protocol B: each finger has a slot; a tracking id of -1 lifts it; SYN_REPORT ends a frame.
+            const int Slots = 10;
+            float[] x = new float[Slots], y = new float[Slots];
+            bool[] down = new bool[Slots], dirty = new bool[Slots];
+            int slot = 0;
+            float sx = 1f / Math.Max(1, bx1 - bx0), sy = 1f / Math.Max(1, by1 - by0);
+            string l;
+            while (!stopped && (l = p.StandardOutput.ReadLine()) != null)
+            {
+                string[] t = l.Trim().Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                if (t.Length < 3) continue;
+                if (t[0] == "EV_SYN" && t[1] == "SYN_REPORT")
+                {
+                    List<Touch> frame = null;
+                    for (int i = 0; i < Slots; i++)
+                    {
+                        if (!dirty[i]) continue;
+                        dirty[i] = false;
+                        Touch tt = new Touch();
+                        tt.Slot = i; tt.X = x[i]; tt.Y = y[i]; tt.Down = down[i];
+                        if (frame == null) frame = new List<Touch>();
+                        frame.Add(tt);
+                    }
+                    if (frame != null) lock (gate) { pending.AddRange(frame); if (pending.Count > 400) pending.RemoveRange(0, pending.Count - 400); }
+                    continue;
+                }
+                if (t[0] == "EV_KEY" && t[1] == "BTN_TOUCH" && t[2] == "UP")
+                {
+                    for (int i = 0; i < Slots; i++) if (down[i]) { down[i] = false; dirty[i] = true; }
+                    continue;
+                }
+                if (t[0] != "EV_ABS") continue;
+                uint v;
+                if (!uint.TryParse(t[2], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out v)) continue;
+                int iv = unchecked((int)v);
+                switch (t[1])
+                {
+                    case "ABS_MT_SLOT": slot = Math.Max(0, Math.Min(Slots - 1, iv)); break;
+                    case "ABS_MT_TRACKING_ID": down[slot] = iv != -1; dirty[slot] = true; break;
+                    case "ABS_MT_POSITION_X": x[slot] = Math.Max(0f, Math.Min(1f, (iv - bx0) * sx)); dirty[slot] = true; break;
+                    case "ABS_MT_POSITION_Y": y[slot] = Math.Max(0f, Math.Min(1f, (iv - by0) * sy)); dirty[slot] = true; break;
+                }
+            }
+            Running = false;
+            if (!stopped) Program.Log("taps: getevent ended");
+        }
+    }
+
+    // A see-through, click-through layer over the phone screen that draws big touch marks:
+    // a dot under each finger, a short trail when it moves, and a ripple when it lifts.
+    class TapLayer : Form
+    {
+        class Mark
+        {
+            public int Key;
+            public PointF P;
+            public DateTime Born, Up = DateTime.MinValue;
+            public List<PointF> Trail = new List<PointF>();
+            public List<DateTime> TrailAt = new List<DateTime>();
+        }
+
+        List<Mark> marks = new List<Mark>();
+        Timer anim;
+        int radius;
+        bool drawnEmpty = true;
+
+        const double GrowMs = 90, RippleMs = 520, TrailMs = 260;
+
+        public TapLayer()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            anim = new Timer();
+            anim.Interval = 15;
+            anim.Tick += delegate { Draw(); };
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x80000 | 0x20 | 0x80 | 0x08000000;   // layered, click-through, no taskbar entry, never takes focus
+                return cp;
+            }
+        }
+
+        // r: the phone screen on the desktop. corner: its corner radius, so marks stay inside the screen.
+        public void Place(Rectangle r, int corner)
+        {
+            if (r == Bounds && corner == radius) return;
+            radius = corner;
+            Bounds = r;
+            drawnEmpty = false;
+            Draw();
+        }
+
+        // x, y: 0..1 across the phone screen as shown. key: one per finger (or the mouse).
+        public void Touch(int key, float x, float y, bool down)
+        {
+            PointF p = new PointF(x * Width, y * Height);
+            DateTime now = DateTime.Now;
+            Mark m = null;
+            foreach (Mark k in marks) if (k.Key == key && k.Up == DateTime.MinValue) { m = k; break; }
+            if (m == null)
+            {
+                if (!down) return;
+                m = new Mark();
+                m.Key = key;
+                m.Born = now;
+                marks.Add(m);
+            }
+            else if (Distance(m.P, p) > 1f)
+            {
+                m.Trail.Add(m.P);
+                m.TrailAt.Add(now);
+            }
+            m.P = p;
+            if (!down) m.Up = now;
+            if (!anim.Enabled) anim.Start();
+        }
+
+        public void Clear()
+        {
+            marks.Clear();
+            Draw();
+        }
+
+        static float Distance(PointF a, PointF b) { float dx = a.X - b.X, dy = a.Y - b.Y; return (float)Math.Sqrt(dx * dx + dy * dy); }
+
+        void Draw()
+        {
+            if (!IsHandleCreated || Width < 4 || Height < 4) return;
+            DateTime now = DateTime.Now;
+            marks.RemoveAll(delegate(Mark k) { return k.Up != DateTime.MinValue && (now - k.Up).TotalMilliseconds > RippleMs; });
+            if (marks.Count == 0)
+            {
+                anim.Stop();
+                if (drawnEmpty) return;
+            }
+            float r = Math.Max(16f, Math.Min(Width, Height) * 0.085f);
+            using (Bitmap b = new Bitmap(Width, Height, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(b))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.Clear(Color.Transparent);
+                    using (GraphicsPath clip = Renderer.Rounded(new RectangleF(0, 0, Width, Height), radius)) g.SetClip(clip);
+                    foreach (Mark m in marks) DrawMark(g, m, now, r);
+                }
+                Push(b);
+            }
+            drawnEmpty = marks.Count == 0;
+        }
+
+        static void DrawMark(Graphics g, Mark m, DateTime now, float r)
+        {
+            // Trail: recent positions, thinner and fainter with age.
+            while (m.TrailAt.Count > 0 && (now - m.TrailAt[0]).TotalMilliseconds > TrailMs) { m.TrailAt.RemoveAt(0); m.Trail.RemoveAt(0); }
+            for (int i = 0; i < m.Trail.Count; i++)
+            {
+                PointF a = m.Trail[i], c = i + 1 < m.Trail.Count ? m.Trail[i + 1] : m.P;
+                float life = 1f - (float)((now - m.TrailAt[i]).TotalMilliseconds / TrailMs);
+                if (life <= 0) continue;
+                using (Pen p = new Pen(Color.FromArgb((int)(110 * life), 20, 20, 24), r * 0.9f * life))
+                {
+                    g.DrawLine(p, a, c);   // flat ends, so the pieces do not overlap into darker beads
+                }
+            }
+
+            float scale = 1f, alpha = 1f;
+            double age = (now - m.Born).TotalMilliseconds;
+            if (age < GrowMs) scale = 0.6f + 0.4f * (float)(age / GrowMs);
+            if (m.Up != DateTime.MinValue)
+            {
+                float t = (float)Math.Min(1.0, (now - m.Up).TotalMilliseconds / RippleMs);
+                float ease = 1f - (1f - t) * (1f - t);
+                // Ripple: a ring that grows from the finger and fades.
+                float rr = r * (1f + 1.6f * ease);
+                int ra = (int)(235 * (1f - t));
+                if (ra > 0)
+                {
+                    RectangleF ring = new RectangleF(m.P.X - rr, m.P.Y - rr, rr * 2, rr * 2);
+                    using (Pen halo = new Pen(Color.FromArgb(ra * 60 / 100, 0, 0, 0), r * 0.16f + 4f)) g.DrawEllipse(halo, ring);
+                    using (Pen pen = new Pen(Color.FromArgb(ra, 255, 255, 255), r * 0.16f)) g.DrawEllipse(pen, ring);
+                }
+                alpha = Math.Max(0f, 1f - t * 2.5f);   // the dot itself fades quickly
+                if (alpha <= 0) return;
+            }
+            float d = r * scale;
+            RectangleF dot = new RectangleF(m.P.X - d, m.P.Y - d, d * 2, d * 2);
+            // A dark see-through center with a white edge and a dark outline: visible on light and dark apps alike.
+            using (SolidBrush fill = new SolidBrush(Color.FromArgb((int)(95 * alpha), 20, 20, 24))) g.FillEllipse(fill, dot);
+            using (Pen halo = new Pen(Color.FromArgb((int)(150 * alpha), 0, 0, 0), r * 0.13f + 4f)) g.DrawEllipse(halo, dot);
+            using (Pen pen = new Pen(Color.FromArgb((int)(245 * alpha), 255, 255, 255), r * 0.13f)) g.DrawEllipse(pen, dot);
+        }
+
+        // Hands the picture, with its transparency, to Windows.
+        void Push(Bitmap b)
+        {
+            IntPtr screen = Native.GetDC(IntPtr.Zero);
+            IntPtr mem = Native.CreateCompatibleDC(screen);
+            IntPtr hb = IntPtr.Zero, old = IntPtr.Zero;
+            try
+            {
+                hb = b.GetHbitmap(Color.FromArgb(0));
+                old = Native.SelectObject(mem, hb);
+                Native.SIZE size = new Native.SIZE(); size.cx = b.Width; size.cy = b.Height;
+                Native.POINT src = new Native.POINT();
+                Native.POINT dst = new Native.POINT(); dst.X = Left; dst.Y = Top;
+                Native.BLENDFUNCTION blend = new Native.BLENDFUNCTION();
+                blend.BlendOp = 0; blend.SourceConstantAlpha = 255; blend.AlphaFormat = 1;   // AC_SRC_ALPHA
+                Native.UpdateLayeredWindow(Handle, screen, ref dst, ref size, mem, ref src, 0, ref blend, 2);   // ULW_ALPHA
+            }
+            catch (Exception ex) { Program.Log("taps draw: " + ex.Message); }
+            finally
+            {
+                if (old != IntPtr.Zero) Native.SelectObject(mem, old);
+                if (hb != IntPtr.Zero) Native.DeleteObject(hb);
+                Native.DeleteDC(mem);
+                Native.ReleaseDC(IntPtr.Zero, screen);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) { anim.Stop(); anim.Dispose(); }
+            base.Dispose(disposing);
         }
     }
 
@@ -2404,7 +2825,8 @@ namespace DemoStage
         Picker winBox;
         Picker srcBox, shapeBox;
         Check hideTitleBox;
-        Check awakeBox, touchBox, reconnectBox, cutoutBox, recordBox;
+        Check awakeBox, reconnectBox, cutoutBox, recordBox;
+        Picker touchBox;
         Picker posBox, bezelBox;
         TextField captionBox;
         LinkLabel checkLabel;
@@ -2775,9 +3197,9 @@ namespace DemoStage
             // Options for the chosen phone type. Only one group shows; switching phones slides one shut and the other open.
             Label a1 = AddLabel("Android options", 362, 440, 300);
             awakeBox = AddCheck("Keep phone awake", 362, 460, 148);
-            touchBox = AddCheck("Show touches", 512, 460, 112);
-            reconnectBox = AddCheck("Auto-reconnect", 626, 460, 122);
-            recordBox = AddCheck("Record video", 750, 460, 114);
+            reconnectBox = AddCheck("Auto-reconnect", 512, 460, 122);
+            recordBox = AddCheck("Record video", 636, 460, 114);
+            touchBox = AddPicker(756, 457, 228, TouchNames);
             Label a2 = AddLabel("Extra scrcpy options", 362, 495, 130);
             extraBox = AddText(494, 490, 490);
             scrcpyLabel = AddLabel("", 362, 529, 486);
@@ -2863,7 +3285,7 @@ namespace DemoStage
             bezelBox.SelectedIndexChanged += delegate { if (!loading) { s.Bezel = bezelBox.SelectedIndex; Changed(); } };
             cutoutBox.CheckedChanged += delegate { if (!loading) { s.Cutout = cutoutBox.Checked; Changed(); } };
             awakeBox.CheckedChanged += delegate { if (!loading) s.StayAwake = awakeBox.Checked; };
-            touchBox.CheckedChanged += delegate { if (!loading) s.ShowTouches = touchBox.Checked; };
+            touchBox.SelectedIndexChanged += delegate { if (!loading) s.Touches = touchBox.SelectedIndex; };
             reconnectBox.CheckedChanged += delegate { if (!loading) s.AutoReconnect = reconnectBox.Checked; };
             recordBox.CheckedChanged += delegate { if (!loading) s.Record = recordBox.Checked; };
 
@@ -3106,6 +3528,8 @@ namespace DemoStage
             if (on) SizeTo(S(780), S(634)); else SizeTo(S(1000), S(716));
             if (on) simplePanel.BringToFront();
         }
+
+        public static readonly string[] TouchNames = new string[] { "Touches: hidden", "Touches: small dots", "Touches: big rings" };
 
         public const string MissingScrcpy = "FIX   scrcpy was not found. DemoStage needs it to show an Android phone.\r\n1. Download the Windows zip from https://github.com/Genymobile/scrcpy/releases\r\n2. Unzip it next to DemoStage.exe, or anywhere on your PATH.\r\n3. Start DemoStage again, or open More options and click Find scrcpy.";
         const string MissingUxPlay = "Click Check phone before a call.\r\niPhone mirroring is off because UxPlay was not found (optional). To add it, install uxplay-windows from https://github.com/leapbtw/uxplay-windows/releases and start DemoStage again.";
@@ -3493,7 +3917,7 @@ namespace DemoStage
             bezelBox.SelectedIndex = s.Bezel;
             cutoutBox.Checked = s.Cutout;
             awakeBox.Checked = s.StayAwake;
-            touchBox.Checked = s.ShowTouches;
+            touchBox.SelectedIndex = s.Touches;
             reconnectBox.Checked = s.AutoReconnect;
             recordBox.Checked = s.Record;
             fullBox.Checked = s.Fullscreen;
@@ -3737,6 +4161,13 @@ namespace DemoStage
         int refreshTicks;
         DateTime lastUnfull = DateTime.MinValue;
         Rectangle expected;           // where the phone window's outer edge should be
+        TapLayer taps;                // big touch marks over the phone screen
+        TouchFeed feed;               // the phone's touch screen, read over adb
+        Timer tapTimer;
+        bool mouseDown, mouseWas;     // a mouse press that started on the phone picture
+        bool launchedDots;            // scrcpy was started with --show-touches (it puts the setting back itself)
+        int dotsBefore = -1;          // the phone's own show_touches value before we changed it live; -1 if we did not
+        bool dotsAsked;
         int cropW, cropH;             // title bar and border size hidden by cropping a borrowed window
 
         public StageForm(Settings settings, Screen screen)
@@ -3762,6 +4193,10 @@ namespace DemoStage
             timer = new Timer();
             timer.Interval = 250;
             timer.Tick += delegate { Tick(); };
+
+            tapTimer = new Timer();
+            tapTimer.Interval = 15;
+            tapTimer.Tick += delegate { try { TickTaps(); } catch (Exception ex) { tapTimer.Stop(); Program.Log("ERROR in taps " + ex); } };
         }
 
         protected override void OnShown(EventArgs e)
@@ -3818,6 +4253,20 @@ namespace DemoStage
             menu.Items.Add(Item("Show your logo", s.LeftShow, delegate { s.LeftShow = !s.LeftShow; Relook(); }));
             menu.Items.Add(Item("Show customer logo", s.RightShow, delegate { s.RightShow = !s.RightShow; Relook(); }));
             menu.Items.Add(Item("Caption...", false, delegate { EditCaption(); }));
+            if (s.Source == 0)
+            {
+                ToolStripMenuItem tm = new ToolStripMenuItem("Touches");
+                tm.ForeColor = Ui.Text;
+                tm.Padding = new Padding(2, 5, 2, 5);
+                Ui.StyleMenu(tm.DropDown);
+                string[] tn = new string[] { "Hidden", "Small dots (Android's own)", "Big rings" };
+                for (int i = 0; i < 3; i++)
+                {
+                    int v = i;
+                    tm.DropDownItems.Add(Item(tn[i], s.Touches == v, delegate { SetTouches(v); }));
+                }
+                menu.Items.Add(tm);
+            }
             menu.Items.Add("-");
             menu.Items.Add(Item("Reconnect phone", "F5", false, delegate { StartPhone(); }));
             menu.Items.Add(Item("Full screen", "F11", full, delegate { SetFullscreen(!full); }));
@@ -3996,6 +4445,138 @@ namespace DemoStage
                 Native.SetWindowPos(hole.Handle, IntPtr.Zero, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
             }
             catch { }
+            finally { UpdateTaps(); }
+        }
+
+        // ---- touches ----
+
+        // Switches how touches show, live. Android's dots are a phone setting, changed over adb;
+        // big rings are drawn by DemoStage over the phone picture.
+        void SetTouches(int v)
+        {
+            int was = s.Touches;
+            s.Touches = v;
+            if (s.Source == 0 && proc != null && (was == 1) != (v == 1)) SetDots(v == 1);
+            UpdateTaps();
+        }
+
+        string AdbPrefix { get { return serial.Length > 0 ? "-s " + serial + " " : ""; } }
+
+        void SetDots(bool on)
+        {
+            string adb = Preflight.AdbPath(s.ScrcpyPath), pre = AdbPrefix;
+            // Remember the phone's own value once, so it can be put back when the stage is done with the phone.
+            // Not needed when scrcpy turned the dots on: it puts the value back itself when it closes.
+            bool remember = !launchedDots && !dotsAsked;
+            if (remember) dotsAsked = true;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                if (remember)
+                {
+                    string cur = TouchFeed.Capture(adb, pre + "shell settings get system show_touches", 6000);
+                    int b;
+                    dotsBefore = cur != null && int.TryParse(cur.Trim(), out b) ? b : 0;
+                }
+                TouchFeed.Capture(adb, pre + "shell settings put system show_touches " + (on ? "1" : "0"), 6000);
+            });
+        }
+
+        // Puts back the phone's dots setting if it was changed live. sync: wait for it (closing).
+        void RestoreDots(bool sync)
+        {
+            int before = dotsBefore;
+            bool asked = dotsAsked;
+            dotsBefore = -1;
+            dotsAsked = false;
+            if (!asked || s.Source != 0) return;
+            string adb = Preflight.AdbPath(s.ScrcpyPath), pre = AdbPrefix;
+            System.Threading.WaitCallback put = delegate { TouchFeed.Capture(adb, pre + "shell settings put system show_touches " + Math.Max(0, before), 6000); };
+            if (sync) put(null);
+            else System.Threading.ThreadPool.QueueUserWorkItem(put);
+        }
+
+        // Starts or stops reading the phone's touch screen, and shows, moves or hides the layer the rings are drawn on.
+        void UpdateTaps()
+        {
+            try
+            {
+                bool read = s.Touches == 2 && s.Source == 0 && proc != null;
+                bool show = read && phone != IntPtr.Zero && !blank && WindowState != FormWindowState.Minimized && target.Width > 8 && target.Height > 8;
+                if (read && feed == null)
+                {
+                    feed = new TouchFeed(Preflight.AdbPath(s.ScrcpyPath), serial);
+                    feed.Start();
+                }
+                if (!read && feed != null) { feed.Stop(); feed = null; }
+                if (taps != null && (taps.IsDisposed || !taps.IsHandleCreated))
+                {
+                    // The layer is owned by the phone window, so it goes away with it. Make a new one.
+                    try { taps.Dispose(); } catch { }
+                    taps = null;
+                }
+                if (!show)
+                {
+                    mouseDown = false;
+                    if (taps != null)
+                    {
+                        taps.Clear();
+                        Native.SetOwner(taps.Handle, IntPtr.Zero);
+                        if (taps.Visible) taps.Hide();
+                    }
+                    if (feed == null) tapTimer.Stop();
+                    else if (!tapTimer.Enabled) tapTimer.Start();   // keeps the queue empty while hidden
+                    return;
+                }
+                if (taps == null) taps = new TapLayer();
+                if (!taps.Visible) taps.Show();
+                taps.Place(target, layout.Radius);
+                Native.SetOwner(taps.Handle, phone);
+                Native.SetWindowPos(taps.Handle, IntPtr.Zero, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+                if (!tapTimer.Enabled) tapTimer.Start();
+            }
+            catch (Exception ex) { Program.Log("taps: " + ex.Message); }
+        }
+
+        void TickTaps()
+        {
+            bool shown = taps != null && !taps.IsDisposed && taps.IsHandleCreated && taps.Visible;
+            if (feed != null)
+            {
+                List<TouchFeed.Touch> got = feed.Take();
+                if (got != null && shown)
+                {
+                    // The touch panel reports positions as if the phone were upright. Turn them to match the screen.
+                    // If the phone's answer is out of date (the picture just rotated), go by the picture's shape.
+                    int o = feed.Orientation;
+                    bool wide = aspect > 1f;
+                    if (wide != (feed.PanelLandscape ^ ((o & 1) == 1))) o = wide != feed.PanelLandscape ? 1 : 0;
+                    foreach (TouchFeed.Touch t in got)
+                    {
+                        float x, y;
+                        switch (o)
+                        {
+                            case 1: x = t.Y; y = 1f - t.X; break;
+                            case 2: x = 1f - t.X; y = 1f - t.Y; break;
+                            case 3: x = 1f - t.Y; y = t.X; break;
+                            default: x = t.X; y = t.Y; break;
+                        }
+                        taps.Touch(t.Slot, x, y, t.Down);
+                    }
+                }
+            }
+            if (!shown) return;
+
+            // Mouse clicks on the phone picture: scrcpy passes them to the phone, but its touch screen never sees them.
+            int vk = Native.GetSystemMetrics(23) != 0 ? 2 : 1;   // SM_SWAPBUTTON: left-handed mouse
+            bool pressed = (Native.GetAsyncKeyState(vk) & 0x8000) != 0;
+            Native.POINT c;
+            if (!Native.GetCursorPos(out c)) return;
+            float mx = (c.X - target.X) / (float)target.Width, my = (c.Y - target.Y) / (float)target.Height;
+            if (pressed && !mouseWas && target.Contains(c.X, c.Y) && Native.WindowFromPoint(c) == phone) mouseDown = true;
+            mouseWas = pressed;
+            if (!mouseDown) return;
+            taps.Touch(-1, Math.Max(0f, Math.Min(1f, mx)), Math.Max(0f, Math.Min(1f, my)), pressed);
+            if (!pressed) mouseDown = false;
         }
 
         protected override void OnPaintBackground(PaintEventArgs e) { }
@@ -4109,7 +4690,8 @@ namespace DemoStage
                 + " --window-x=" + target.X + " --window-y=" + target.Y + " --window-height=" + target.Height;
             if (serial.Length > 0) args += " --serial=" + serial;
             if (s.StayAwake) args += " --stay-awake";
-            if (s.ShowTouches) args += " --show-touches";
+            launchedDots = s.Touches == 1;
+            if (launchedDots) args += " --show-touches";
             recordFile = "";
             if (s.Record)
             {
@@ -4600,6 +5182,7 @@ namespace DemoStage
             if (Math.Abs(a - aspect) / aspect > 0.03f)
             {
                 // The phone rotated (scrcpy resized its own window): refit the frame.
+                if (feed != null) feed.QueryOrientation();
                 aspect = a;
                 s.LastAspect = a;
                 reapply = 0;
@@ -4674,6 +5257,7 @@ namespace DemoStage
             phone = IntPtr.Zero;
             PlaceHole();
             if (adopted) ReleaseWindow(h);
+            RestoreDots(sync);
             if (p == null) { if (after != null) after(); return; }
             // A recording needs a clean exit to be playable, so give it longer.
             int wait = recordFile.Length > 0 ? 6000 : 1500;
@@ -4713,6 +5297,9 @@ namespace DemoStage
             StopPhone(true, null);
             try { if (hole != null) { hole.Close(); hole = null; } } catch { }
             try { if (mask != null) { mask.Close(); mask = null; } } catch { }
+            tapTimer.Stop();
+            if (feed != null) { feed.Stop(); feed = null; }
+            try { if (taps != null) { taps.Close(); taps = null; } } catch { }
             base.OnFormClosing(e);
         }
     }
