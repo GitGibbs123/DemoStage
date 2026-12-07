@@ -1,6 +1,7 @@
-// DemoStage: a launcher and presentation stage for scrcpy.
-// Shows a fullscreen branded background with a phone frame, and places a stock
-// scrcpy window inside the frame. scrcpy itself is not modified.
+// DemoStage: a launcher and presentation stage for live phone demos.
+// Shows a fullscreen branded background with a phone frame and draws the phone's screen
+// inside it. Android mirroring is built in (see server/ for the part that runs on the phone);
+// a stock scrcpy or AirPlay window can still be placed in the frame instead.
 //
 // Written in plain C# 5 so it also compiles with the csc.exe that ships with Windows
 // (see build.cmd).
@@ -253,7 +254,8 @@ namespace DemoStage
         public float LastAspect = 0.45f;
         public string LastPreset = "";
         public bool Fullscreen = false;
-        public int Source = 0;                                   // 0 Android via scrcpy, 1 another app's window (iPhone via AirPlay receiver)
+        public int Source = 0;                                   // 0 Android, 1 another app's window (iPhone via AirPlay receiver)
+        public int Engine = 0;                                   // Android only: 0 built-in mirroring, 1 scrcpy
         public string WindowTitle = "";
         public int Shape = 0;                                    // 0 iPhone portrait, 1 iPhone landscape, 2 match the window
         public bool HideTitle = true;
@@ -298,6 +300,7 @@ namespace DemoStage
                 o.Add("LastPreset=" + LastPreset);
                 o.Add("Fullscreen=" + (Fullscreen ? "1" : "0"));
                 o.Add("Source=" + Source);
+                o.Add("Engine=" + Engine);
                 o.Add("WindowTitle=" + WindowTitle);
                 o.Add("Shape=" + Shape);
                 o.Add("HideTitle=" + (HideTitle ? "1" : "0"));
@@ -356,6 +359,7 @@ namespace DemoStage
                         case "LastPreset": LastPreset = v; break;
                         case "Fullscreen": Fullscreen = v == "1"; break;
                         case "Source": Source = ToInt(v, 0, 0, 1); break;
+                        case "Engine": Engine = ToInt(v, 0, 0, 1); break;
                         case "WindowTitle": WindowTitle = v; break;
                         case "Shape": Shape = ToInt(v, 0, 0, 2); break;
                         case "HideTitle": HideTitle = v == "1"; break;
@@ -888,7 +892,7 @@ namespace DemoStage
     // Checks the phone connection before a demo. Returns true when everything is ready.
     static class Preflight
     {
-        static string Run(string exe, string args, int ms)
+        public static string Run(string exe, string args, int ms)
         {
             try
             {
@@ -902,43 +906,70 @@ namespace DemoStage
                 try { psi.WorkingDirectory = Path.GetDirectoryName(exe); } catch { }
                 StringBuilder sb = new StringBuilder();
                 using (Process p = new Process())
+                using (System.Threading.CountdownEvent eof = new System.Threading.CountdownEvent(2))
                 {
                     p.StartInfo = psi;
-                    DataReceivedEventHandler h = delegate(object o, DataReceivedEventArgs e) { if (e.Data != null) lock (sb) sb.AppendLine(e.Data); };
+                    DataReceivedEventHandler h = delegate(object o, DataReceivedEventArgs e)
+                    {
+                        if (e.Data != null) { lock (sb) sb.AppendLine(e.Data); }
+                        else try { eof.Signal(); } catch { }
+                    };
                     p.OutputDataReceived += h;
                     p.ErrorDataReceived += h;
                     p.Start();
                     p.BeginOutputReadLine();
                     p.BeginErrorReadLine();
                     if (!p.WaitForExit(ms)) { try { p.Kill(); } catch { } return null; }
-                    p.WaitForExit(1500);   // lets the output readers finish; bounded in case a child holds the pipe
+                    // Let the output readers finish. Bounded, because a child (the adb server) can keep the pipe open.
+                    eof.Wait(1500);
                 }
                 lock (sb) return sb.ToString();
             }
             catch { return null; }
         }
 
-        public static bool Check(string scrcpyPath, out string report)
+        // builtIn: check for DemoStage's own mirroring (needs only adb, fetched once if missing) instead of scrcpy.
+        public static bool Check(string scrcpyPath, bool builtIn, out string report)
         {
             List<string> o = new List<string>();
             bool ok = true;
-            if (string.IsNullOrEmpty(scrcpyPath) || !File.Exists(scrcpyPath))
+            string adb;
+            if (builtIn)
             {
-                report = LauncherForm.MissingScrcpy;
-                return false;
+                adb = Adb.Find(scrcpyPath);
+                if (adb.Length == 0)
+                {
+                    string err;
+                    adb = Adb.Download(out err);
+                    if (adb.Length == 0)
+                    {
+                        report = "FIX   Could not download adb, the Android USB tool (" + err + ").\r\nCheck the internet connection and click Check phone again, or unzip Android platform-tools next to DemoStage.exe.";
+                        return false;
+                    }
+                    o.Add("OK    Downloaded adb from Google (one time)");
+                }
+                o.Add("OK    Built-in mirroring, no scrcpy needed");
             }
-            string ver = Run(scrcpyPath, "--version", 6000);
-            if (ver != null && ver.Trim().Length > 0)
+            else
             {
-                string first = ver.Trim().Split('\n')[0].Trim();
-                int lt = first.IndexOf('<');
-                if (lt > 0) first = first.Substring(0, lt).Trim();
-                o.Add("OK    " + first);
-            }
-            else { o.Add("FIX   scrcpy did not start."); ok = false; }
+                if (string.IsNullOrEmpty(scrcpyPath) || !File.Exists(scrcpyPath))
+                {
+                    report = LauncherForm.MissingScrcpy;
+                    return false;
+                }
+                string ver = Run(scrcpyPath, "--version", 6000);
+                if (ver != null && ver.Trim().Length > 0)
+                {
+                    string first = ver.Trim().Split('\n')[0].Trim();
+                    int lt = first.IndexOf('<');
+                    if (lt > 0) first = first.Substring(0, lt).Trim();
+                    o.Add("OK    " + first);
+                }
+                else { o.Add("FIX   scrcpy did not start."); ok = false; }
 
-            string adb = Path.Combine(Path.GetDirectoryName(scrcpyPath), "adb.exe");
-            if (!File.Exists(adb)) adb = "adb";
+                adb = Path.Combine(Path.GetDirectoryName(scrcpyPath), "adb.exe");
+                if (!File.Exists(adb)) adb = "adb";
+            }
             string list = Run(adb, "devices -l", 12000);
             if (list == null)
             {
@@ -2058,12 +2089,12 @@ namespace DemoStage
             P(t, "Tip: launch 15 minutes before a call and leave it running. Minimize it until you need it.");
 
             H(t, "Android: first-time setup");
-            P(t, "Android mirroring uses a free app called scrcpy.");
-            P(t, "1. Get scrcpy. Download the Windows zip from https://github.com/Genymobile/scrcpy/releases and unzip it next to DemoStage.exe, or anywhere on your PATH. DemoStage finds it by itself; if it does not, open More options, click Find scrcpy, and choose scrcpy.exe.");
-            P(t, "2. On the phone: Settings, About phone, tap Build number 7 times.");
-            P(t, "3. Settings, System, Developer options, turn on USB debugging.");
-            P(t, "4. Plug the phone into the PC with a data cable (not a charge-only cable).");
-            P(t, "5. Unlock the phone and tap Allow on the USB debugging prompt. Tick Always allow.");
+            P(t, "Android mirroring is built in. Nothing is installed on the phone. The first time, DemoStage downloads adb (Google's Android USB tool, about 7 MB).");
+            P(t, "1. On the phone: Settings, About phone, tap Build number 7 times.");
+            P(t, "2. Settings, System, Developer options, turn on USB debugging.");
+            P(t, "3. Plug the phone into the PC with a data cable (not a charge-only cable).");
+            P(t, "4. Unlock the phone and tap Allow on the USB debugging prompt. Tick Always allow.");
+            P(t, "Prefer scrcpy? Install it, then pick scrcpy under More options, Mirroring.");
             P(t, "After that, Android needs no setup. Plug in and Launch.");
 
             if (Program.ShowIphone)
@@ -2086,6 +2117,7 @@ namespace DemoStage
             P(t, "Right-click the background to change the background, logos, phone position or caption live.");
             P(t, "Ctrl+Alt+P blanks the phone (hides it behind your logo). Press again to bring it back.");
             P(t, "Ctrl+Alt+G saves a screenshot to Pictures, DemoStage.");
+            P(t, "Built-in mirroring: click and drag on the phone picture to tap and swipe. Mouse back button is Back, middle button is Home.");
             P(t, "F11 switches full screen. F5 reconnects the phone. Esc leaves full screen. Close the stage with its X button or Alt+F4.");
             P(t, "Closing the stage brings you back here.");
 
@@ -2405,7 +2437,7 @@ namespace DemoStage
         Picker srcBox, shapeBox;
         Check hideTitleBox;
         Check awakeBox, touchBox, reconnectBox, cutoutBox, recordBox;
-        Picker posBox, bezelBox;
+        Picker posBox, bezelBox, engineBox;
         TextField captionBox;
         LinkLabel checkLabel;
         FlatBtn checkBtn;
@@ -2778,12 +2810,14 @@ namespace DemoStage
             touchBox = AddCheck("Show touches", 512, 460, 112);
             reconnectBox = AddCheck("Auto-reconnect", 626, 460, 122);
             recordBox = AddCheck("Record video", 750, 460, 114);
-            Label a2 = AddLabel("Extra scrcpy options", 362, 495, 130);
-            extraBox = AddText(494, 490, 490);
+            Label a2 = AddLabel("Mirroring", 362, 495, 80);
+            engineBox = AddPicker(444, 490, 160, new string[] { "Built in", "scrcpy" });
+            Label a3 = AddLabel("scrcpy options", 620, 495, 100);
+            extraBox = AddText(722, 490, 262);
             scrcpyLabel = AddLabel("", 362, 529, 486);
             scrcpyLabel.AutoEllipsis = true;
             FlatBtn locate = AddButton("Find scrcpy...", 854, 523, 130, 26, delegate { LocateScrcpy(); });
-            androidPanel = MakeGroup(362, 440, 622, GroupH, a1, awakeBox, touchBox, reconnectBox, recordBox, a2, extraBox, scrcpyLabel, locate);
+            androidPanel = MakeGroup(362, 440, 622, GroupH, a1, awakeBox, touchBox, reconnectBox, recordBox, a2, engineBox, a3, extraBox, scrcpyLabel, locate);
 
             Label i1 = AddLabel("iPhone / other app options", 362, 440, 300);
             winBox = AddPicker(362, 460, 300, null);
@@ -2860,6 +2894,7 @@ namespace DemoStage
             hideTitleBox.CheckedChanged += delegate { if (!loading) s.HideTitle = hideTitleBox.Checked; };
             captionBox.TextChanged += delegate { if (!loading) { s.Caption = captionBox.Text; Changed(); } };
             posBox.SelectedIndexChanged += delegate { if (!loading) { s.PhonePos = posBox.SelectedIndex; Changed(); } };
+            engineBox.SelectedIndexChanged += delegate { if (!loading) { s.Engine = engineBox.SelectedIndex; SettingsToUi(); } };
             bezelBox.SelectedIndexChanged += delegate { if (!loading) { s.Bezel = bezelBox.SelectedIndex; Changed(); } };
             cutoutBox.CheckedChanged += delegate { if (!loading) { s.Cutout = cutoutBox.Checked; Changed(); } };
             awakeBox.CheckedChanged += delegate { if (!loading) s.StayAwake = awakeBox.Checked; };
@@ -3112,10 +3147,11 @@ namespace DemoStage
 
         bool HaveScrcpy { get { return s.ScrcpyPath.Length > 0 && File.Exists(s.ScrcpyPath); } }
 
-        // Says at startup what is missing and where to get it. scrcpy is required; UxPlay only adds the iPhone choice.
+        // Says at startup what is missing and where to get it. scrcpy is needed only if chosen instead of
+        // built-in mirroring; UxPlay only adds the iPhone choice.
         void ShowDependencies()
         {
-            if (!HaveScrcpy) ShowCheck(MissingScrcpy, false);
+            if (s.Engine == 1 && !HaveScrcpy) ShowCheck(MissingScrcpy, false);
             else if (!Program.ShowIphone) ShowCheck(MissingUxPlay, null);
         }
 
@@ -3425,11 +3461,12 @@ namespace DemoStage
             simpleCheckBtn.Enabled = false;
             ShowCheck("Checking...", null);
             string path = s.ScrcpyPath;
+            bool builtIn = s.Engine == 0;
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
                 string report;
                 bool ok;
-                try { ok = Preflight.Check(path, out report); }
+                try { ok = Preflight.Check(path, builtIn, out report); }
                 catch (Exception ex) { ok = false; report = "FIX   " + ex.Message; }
                 try
                 {
@@ -3521,7 +3558,17 @@ namespace DemoStage
             colorA.Visible = s.BgMode < 2;
             colorB.Visible = s.BgMode == 1;
             bgTile.Visible = s.BgMode == 2;
-            scrcpyLabel.Text = s.ScrcpyPath.Length > 0
+            engineBox.SelectedIndex = s.Engine;
+            extraBox.Enabled = s.Engine == 1;
+            recordBox.Enabled = s.Engine == 1;   // recording is scrcpy only for now
+            if (s.Engine == 0)
+            {
+                string adbPath = Adb.Find(s.ScrcpyPath);
+                scrcpyLabel.Text = adbPath.Length > 0
+                    ? "Built-in mirroring, using adb: " + adbPath
+                    : "Built-in mirroring. adb is downloaded from Google the first time.";
+            }
+            else scrcpyLabel.Text = s.ScrcpyPath.Length > 0
                 ? "scrcpy app: " + s.ScrcpyPath
                 : "scrcpy not found. Download it, then click Find scrcpy and choose scrcpy.exe.";
             receiverLabel.Text = s.ReceiverPath.Length > 0 && File.Exists(s.ReceiverPath)
@@ -3670,7 +3717,7 @@ namespace DemoStage
         {
             if (stage != null) return;
             if (s.Source == 1) EnsureReceiver();   // start the AirPlay receiver if it is not already running
-            if (s.Source == 0 && !HaveScrcpy)
+            if (s.Source == 0 && s.Engine == 1 && !HaveScrcpy)
             {
                 s.ScrcpyPath = FindScrcpy(s.ScrcpyPath);   // it may have been installed since the launcher opened
                 SettingsToUi();
@@ -3699,7 +3746,408 @@ namespace DemoStage
         }
     }
 
-    // The fullscreen backdrop. Owns and positions the scrcpy window.
+    // Finds adb (Android's own USB debugging tool), and fetches it from Google once if it is missing.
+    // adb is the only outside program built-in mirroring needs.
+    static class Adb
+    {
+        public const string DownloadUrl = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip";
+
+        public static string Downloaded { get { return Path.Combine(Path.Combine(Paths.Root, "platform-tools"), "adb.exe"); } }
+
+        public static string Find(string scrcpyPath)
+        {
+            List<string> c = new List<string>();
+            try
+            {
+                string dir = AppDomain.CurrentDomain.BaseDirectory;
+                c.Add(Path.Combine(dir, "adb.exe"));
+                try { foreach (string sub in Directory.GetDirectories(dir)) c.Add(Path.Combine(sub, "adb.exe")); } catch { }
+                c.Add(Downloaded);
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                c.Add(Path.Combine(local, @"Android\Sdk\platform-tools\adb.exe"));
+                foreach (string part in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
+                    if (part.Trim().Length > 0) c.Add(Path.Combine(part.Trim(), "adb.exe"));
+                if (!string.IsNullOrEmpty(scrcpyPath)) c.Add(Path.Combine(Path.GetDirectoryName(scrcpyPath), "adb.exe"));
+            }
+            catch { }
+            foreach (string p in c)
+            {
+                try { if (File.Exists(p)) return p; } catch { }
+            }
+            return "";
+        }
+
+        // Downloads Google's platform tools into %APPDATA%\DemoStage\platform-tools. Returns the adb path, or "" and an error.
+        public static string Download(out string error)
+        {
+            error = "";
+            string zip = Path.Combine(Path.GetTempPath(), "DemoStage-platform-tools.zip");
+            try
+            {
+                System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)3072;   // TLS 1.2
+                using (System.Net.WebClient wc = new System.Net.WebClient()) wc.DownloadFile(DownloadUrl, zip);
+                string target = Path.Combine(Paths.Root, "platform-tools");
+                if (Directory.Exists(target)) Directory.Delete(target, true);
+                System.IO.Compression.ZipFile.ExtractToDirectory(zip, Paths.Root);
+                Program.Log("adb downloaded to " + target);
+                return File.Exists(Downloaded) ? Downloaded : "";
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                Program.Log("adb download failed: " + ex);
+                return "";
+            }
+            finally { try { File.Delete(zip); } catch { } }
+        }
+    }
+
+    // Built-in mirroring. Puts DemoStage's own small server on the phone (server/demostage-server.jar,
+    // compiled into this exe), and reads the phone screen from it as JPEG frames sized exactly for the stage.
+    // Nothing is installed on the phone and no other mirroring app is needed.
+    class Mirror
+    {
+        const string RemoteJar = "/data/local/tmp/demostage-server.jar";
+
+        public Action<Bitmap> OnFrame;     // called on a worker thread; the receiver owns the bitmap
+        public Action<string> OnStatus;    // progress text, worker thread
+        public Action<string> OnEnded;     // null text means stopped on purpose; worker thread
+        public string DeviceName = "";
+
+        string adb, scrcpyPath, serial;
+        int boxW, boxH, quality;
+        bool stayAwake, showTouches;
+        string oldStayOn, oldTouches;
+        int port;
+        Process server;
+        System.Net.Sockets.TcpClient tcp;
+        System.Net.Sockets.NetworkStream stream;
+        volatile bool stopping;
+        int ended;
+        readonly object writeLock = new object();
+        readonly List<string> output = new List<string>();
+
+        public Mirror(Settings s, string preferredSerial, int w, int h)
+        {
+            scrcpyPath = s.ScrcpyPath;
+            serial = preferredSerial ?? "";
+            stayAwake = s.StayAwake;
+            showTouches = s.ShowTouches;
+            quality = 80;
+            boxW = Math.Max(16, w);
+            boxH = Math.Max(16, h);
+        }
+
+        public string Serial { get { return serial; } }
+
+        public void Start()
+        {
+            System.Threading.Thread t = new System.Threading.Thread(Run);
+            t.IsBackground = true;
+            t.Name = "mirror";
+            t.Start();
+        }
+
+        void Status(string text) { if (OnStatus != null && !stopping) OnStatus(text); }
+
+        void End(string why)
+        {
+            if (System.Threading.Interlocked.Exchange(ref ended, 1) != 0) return;
+            if (why != null && !stopping) Program.Log("mirror ended: " + why.Replace("\n", " | "));
+            if (OnEnded != null) OnEnded(stopping ? null : why);
+        }
+
+        string Adb_(string args, int ms)
+        {
+            string a = serial.Length > 0 ? "-s " + serial + " " + args : args;
+            return Preflight.Run(adb, a, ms) ?? "";
+        }
+
+        void Run()
+        {
+            try
+            {
+                string err = Connect();
+                if (err != null) { End(err); return; }
+                ReadFrames();
+                End("The phone disconnected.\n\nPlug it back in, then right-click the background and choose Reconnect phone." + ServerErrors());
+            }
+            catch (Exception ex)
+            {
+                End("The phone disconnected.\n\n" + ex.Message + ServerErrors());
+            }
+        }
+
+        string ServerErrors()
+        {
+            StringBuilder sb = new StringBuilder();
+            lock (output)
+                foreach (string l in output)
+                    if (l.StartsWith("ERROR") || l.IndexOf("Exception") >= 0) { sb.Append("\n" + l); if (sb.Length > 400) break; }
+            return sb.Length > 0 ? "\n" + sb.ToString() : "";
+        }
+
+        // Returns null when frames are flowing, otherwise the message to show.
+        string Connect()
+        {
+            adb = Adb.Find(scrcpyPath);
+            if (adb.Length == 0)
+            {
+                Status("Getting Android's USB tool (adb) from Google.\nThis happens once and takes a few seconds.");
+                string derr;
+                adb = Adb.Download(out derr);
+                if (adb.Length == 0)
+                    return "Could not get adb, the Android USB tool.\n\n" + derr + "\n\nCheck the internet connection, or download Android platform-tools and unzip it next to DemoStage.exe.";
+            }
+            if (stopping) return null;
+            Program.Log("mirror: adb " + adb);
+
+            // Pick the phone.
+            string list = Preflight.Run(adb, "devices", 15000);
+            if (list == null) return "adb did not respond.\n\nUnplug the phone, plug it back in, and choose Reconnect phone.";
+            List<string> ready = new List<string>();
+            bool unauthorized = false, offline = false;
+            foreach (string raw in list.Split('\n'))
+            {
+                string[] t = raw.Trim().Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                if (t.Length < 2 || raw.StartsWith("List of") || raw.StartsWith("*")) continue;
+                if (t[1] == "device") ready.Add(t[0]);
+                else if (t[1] == "unauthorized") unauthorized = true;
+                else offline = true;
+            }
+            if (ready.Count == 0)
+            {
+                if (unauthorized) return "Phone found but not allowed yet.\n\nUnlock the phone and tap Allow on the USB debugging prompt.";
+                if (offline) return "The phone is not responding.\n\nUnplug the cable and plug it back in.";
+                return "Phone not connected.\n\nPlug it in with a data cable, unlock it, and make sure USB debugging is on.";
+            }
+            if (!ready.Contains(serial)) serial = ready[0];
+            Status("Connecting to phone...");
+
+            // Put the server on the phone.
+            string jar = Path.Combine(Paths.Root, "demostage-server.jar");
+            using (Stream res = typeof(Mirror).Assembly.GetManifestResourceStream("demostage-server.jar"))
+            {
+                if (res == null) return "This copy of DemoStage was built without its phone part.\n\nBuild it again with build.cmd.";
+                using (FileStream f = File.Create(jar)) res.CopyTo(f);
+            }
+            string push = Adb_("push \"" + jar + "\" " + RemoteJar, 20000);
+            if (push.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0 && push.IndexOf("pushed", StringComparison.OrdinalIgnoreCase) < 0)
+                return "Could not copy DemoStage's phone part to the phone.\n\n" + push.Trim();
+
+            // An earlier server that was not shut down would still hold the socket name.
+            Adb_("shell pkill -f com.demostage.Server", 5000);
+
+            string fwd = Adb_("forward tcp:0 localabstract:demostage", 8000).Trim();
+            if (!int.TryParse(fwd, out port)) return "adb could not open a connection to the phone.\n\n" + fwd;
+
+            // Phone settings for the demo, put back on stop.
+            if (stayAwake)
+            {
+                oldStayOn = Adb_("shell settings get global stay_on_while_plugged_in", 5000).Trim();
+                Adb_("shell settings put global stay_on_while_plugged_in 7", 5000);
+            }
+            if (showTouches)
+            {
+                oldTouches = Adb_("shell settings get system show_touches", 5000).Trim();
+                Adb_("shell settings put system show_touches 1", 5000);
+            }
+            Adb_("shell input keyevent KEYCODE_WAKEUP", 5000);
+            if (stopping) return null;
+
+            // Start the server. It runs until we disconnect.
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = adb;
+            psi.Arguments = "-s " + serial + " shell CLASSPATH=" + RemoteJar + " app_process / com.demostage.Server " + boxW + " " + boxH + " " + quality;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            Process p = new Process();
+            p.StartInfo = psi;
+            DataReceivedEventHandler h = delegate(object o, DataReceivedEventArgs e)
+            {
+                if (string.IsNullOrEmpty(e.Data)) return;
+                Program.Log("phone: " + e.Data);
+                lock (output) { output.Add(e.Data.Trim()); if (output.Count > 30) output.RemoveAt(0); }
+            };
+            p.OutputDataReceived += h;
+            p.ErrorDataReceived += h;
+            p.Start();
+            Native.KillWithMe(p);
+            p.BeginOutputReadLine();
+            p.BeginErrorReadLine();
+            server = p;
+
+            // adb accepts the PC side at once even before the phone listens, so wait for the server's hello.
+            DateTime until = DateTime.Now.AddSeconds(10);
+            while (!stopping)
+            {
+                bool exited;
+                try { exited = p.HasExited; } catch { exited = true; }
+                if (exited) return "DemoStage's phone part stopped." + ServerErrors();
+                try
+                {
+                    System.Net.Sockets.TcpClient c = new System.Net.Sockets.TcpClient();
+                    c.NoDelay = true;
+                    c.Connect("127.0.0.1", port);
+                    System.Net.Sockets.NetworkStream ns = c.GetStream();
+                    ns.ReadTimeout = 1500;
+                    byte[] hello = new byte[4];
+                    if (ReadFully(ns, hello, 4) && Encoding.ASCII.GetString(hello) == "DSM1")
+                    {
+                        int n = ReadUShort(ns);
+                        byte[] name = new byte[n];
+                        if (ReadFully(ns, name, n)) DeviceName = Encoding.UTF8.GetString(name);
+                        ns.ReadTimeout = System.Threading.Timeout.Infinite;
+                        lock (writeLock) { tcp = c; stream = ns; }
+                        if (stopping) { Close(); return null; }
+                        Program.Log("mirror: connected to " + DeviceName + " (" + serial + ") box " + boxW + "x" + boxH);
+                        return null;
+                    }
+                    c.Close();
+                }
+                catch { }
+                if (DateTime.Now > until) return "The phone did not answer." + ServerErrors();
+                System.Threading.Thread.Sleep(150);
+            }
+            return null;
+        }
+
+        static bool ReadFully(Stream s, byte[] b, int n)
+        {
+            int got = 0;
+            while (got < n)
+            {
+                int r = s.Read(b, got, n - got);
+                if (r <= 0) return false;
+                got += r;
+            }
+            return true;
+        }
+
+        static int ReadUShort(Stream s)
+        {
+            byte[] b = new byte[2];
+            if (!ReadFully(s, b, 2)) throw new IOException("closed");
+            return (b[0] << 8) | b[1];
+        }
+
+        void ReadFrames()
+        {
+            Stream s = stream;
+            if (s == null) return;
+            byte[] head = new byte[8];
+            byte[] buf = new byte[1 << 18];
+            int frames = 0;
+            DateTime since = DateTime.Now;
+            while (!stopping)
+            {
+                if (!ReadFully(s, head, 8)) return;
+                int len = (head[0] << 24) | (head[1] << 16) | (head[2] << 8) | head[3];
+                int w = (head[4] << 8) | head[5], h = (head[6] << 8) | head[7];
+                if (len <= 0 || len > 64 << 20 || w <= 0 || h <= 0) throw new IOException("bad frame from phone");
+                if (buf.Length < len) buf = new byte[len + len / 4];
+                if (!ReadFully(s, buf, len)) return;
+                Bitmap frame = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+                using (MemoryStream ms = new MemoryStream(buf, 0, len, false))
+                using (Bitmap jpg = new Bitmap(ms))
+                using (Graphics g = Graphics.FromImage(frame))
+                {
+                    g.CompositingMode = CompositingMode.SourceCopy;
+                    g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                    g.DrawImage(jpg, new Rectangle(0, 0, w, h));
+                }
+                if (OnFrame != null) OnFrame(frame); else frame.Dispose();
+                frames++;
+                if ((DateTime.Now - since).TotalSeconds >= 30)
+                {
+                    Program.Log("mirror: " + (frames / (DateTime.Now - since).TotalSeconds).ToString("0.0") + " frames/s, last " + w + "x" + h + " " + (len / 1024) + " KB");
+                    frames = 0;
+                    since = DateTime.Now;
+                }
+            }
+        }
+
+        void Send(byte[] b)
+        {
+            lock (writeLock)
+            {
+                if (stream == null) return;
+                try { stream.Write(b, 0, b.Length); } catch { }
+            }
+        }
+
+        static void PutInt(byte[] b, int at, int v)
+        {
+            b[at] = (byte)(v >> 24); b[at + 1] = (byte)(v >> 16); b[at + 2] = (byte)(v >> 8); b[at + 3] = (byte)v;
+        }
+
+        // Asks the phone for pictures that fit inside w x h pixels.
+        public void SetBox(int w, int h)
+        {
+            if (w < 16 || h < 16 || (w == boxW && h == boxH)) return;
+            boxW = w; boxH = h;
+            byte[] b = new byte[9];
+            b[0] = (byte)'B';
+            PutInt(b, 1, w);
+            PutInt(b, 5, h);
+            Send(b);
+        }
+
+        // action 0 down, 1 up, 2 move. x and y are 0..1 across the phone screen.
+        public void Touch(int action, double x, double y)
+        {
+            byte[] b = new byte[10];
+            b[0] = (byte)'T';
+            b[1] = (byte)action;
+            PutInt(b, 2, (int)Math.Round(Math.Max(0, Math.Min(1, x)) * 65535));
+            PutInt(b, 6, (int)Math.Round(Math.Max(0, Math.Min(1, y)) * 65535));
+            Send(b);
+        }
+
+        public void Key(int code)
+        {
+            byte[] b = new byte[5];
+            b[0] = (byte)'K';
+            PutInt(b, 1, code);
+            Send(b);
+        }
+
+        void Close()
+        {
+            lock (writeLock)
+            {
+                try { if (tcp != null) tcp.Close(); } catch { }
+                tcp = null;
+                stream = null;
+            }
+        }
+
+        // Disconnects, stops the server and puts the phone's settings back. Blocks for a moment; call off the UI thread.
+        public void Stop()
+        {
+            stopping = true;
+            Close();
+            Process p = server;
+            server = null;
+            if (p != null)
+            {
+                try { if (!p.WaitForExit(800)) p.Kill(); } catch { }
+                try { p.Dispose(); } catch { }
+            }
+            if (adb == null || adb.Length == 0) return;
+            if (port > 0) Adb_("forward --remove tcp:" + port, 4000);
+            if (oldStayOn != null) Adb_("shell settings put global stay_on_while_plugged_in " + (Valid(oldStayOn) ? oldStayOn : "0"), 4000);
+            if (oldTouches != null) Adb_("shell settings put system show_touches " + (Valid(oldTouches) ? oldTouches : "0"), 4000);
+            End(null);
+        }
+
+        static bool Valid(string v) { int n; return int.TryParse(v, out n); }
+    }
+
+    // The fullscreen backdrop. Draws the phone itself (built-in mirroring), or owns and positions
+    // the scrcpy / AirPlay window inside the frame.
     class StageForm : Form
     {
         Settings s;
@@ -3738,6 +4186,17 @@ namespace DemoStage
         DateTime lastUnfull = DateTime.MinValue;
         Rectangle expected;           // where the phone window's outer edge should be
         int cropW, cropH;             // title bar and border size hidden by cropping a borrowed window
+
+        // Built-in mirroring: frames arrive on a worker thread into `incoming`; the UI thread moves
+        // the newest one to `shown` and paints it straight into the frame.
+        Mirror mirror;
+        bool live;                    // frames are arriving
+        Bitmap incoming, shown;
+        bool framePosted;
+        readonly object frameLock = new object();
+        bool touching;
+
+        bool BuiltIn { get { return s.Source == 0 && s.Engine == 0; } }
 
         public StageForm(Settings settings, Screen screen)
         {
@@ -4003,8 +4462,183 @@ namespace DemoStage
         protected override void OnPaint(PaintEventArgs e)
         {
             if (cache == null) e.Graphics.Clear(Color.Black);
-            else if (cache.Width == ClientSize.Width && cache.Height == ClientSize.Height) e.Graphics.DrawImageUnscaled(cache, 0, 0);
+            else if (cache.Width == ClientSize.Width && cache.Height == ClientSize.Height)
+            {
+                Rectangle c = Rectangle.Intersect(e.ClipRectangle, new Rectangle(0, 0, cache.Width, cache.Height));
+                if (c.Width > 0 && c.Height > 0) e.Graphics.DrawImage(cache, c, c, GraphicsUnit.Pixel);
+                PaintFrame(e.Graphics);
+            }
             else e.Graphics.DrawImage(cache, 0, 0, ClientSize.Width, ClientSize.Height);   // mid-drag: stretch the old picture
+        }
+
+        // Draws the latest phone picture into the screen of the frame, with smooth rounded corners.
+        void PaintFrame(Graphics g)
+        {
+            Bitmap f = shown;
+            if (f == null || !live || blank || resizing) return;
+            Rectangle r = layout.Screen;
+            if (r.Width < 4 || r.Height < 4) return;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            using (GraphicsPath path = Renderer.Rounded(r, layout.Radius))
+            {
+                if (Math.Abs(f.Width - r.Width) <= 2 && Math.Abs(f.Height - r.Height) <= 2)
+                {
+                    // The phone sent exactly the size we draw at: no scaling, pixel for pixel.
+                    using (TextureBrush tb = new TextureBrush(f, WrapMode.Clamp))
+                    {
+                        tb.TranslateTransform(r.X, r.Y);
+                        g.FillPath(tb, path);
+                    }
+                }
+                else
+                {
+                    // Brief moments (rotation, resize) until the phone sends the new size.
+                    g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                    g.SetClip(path);
+                    g.DrawImage(f, r);
+                    g.ResetClip();
+                }
+            }
+            if (!layout.Hole.IsEmpty)
+                using (SolidBrush b = new SolidBrush(Color.Black)) g.FillEllipse(b, layout.Hole);
+        }
+
+        // ---- built-in mirroring ----
+
+        void StartMirror(bool quiet)
+        {
+            if (!quiet || cache == null) SetStatus("Connecting to phone...");
+            Mirror m = new Mirror(s, serial, layout.Screen.Width, layout.Screen.Height);
+            m.OnFrame = delegate(Bitmap b) { FrameIn(m, b); };
+            m.OnStatus = delegate(string t) { OnUi(m, delegate { if (!live) SetStatus(t); }); };
+            m.OnEnded = delegate(string why) { OnUi(m, delegate { MirrorEnded(m, why); }); };
+            mirror = m;
+            live = false;
+            m.Start();
+        }
+
+        void OnUi(Mirror m, MethodInvoker a)
+        {
+            try { BeginInvoke((MethodInvoker)delegate { if (m == mirror && !IsDisposed) a(); }); } catch { }
+        }
+
+        // Worker thread. Keeps only the newest frame, so a busy screen never builds up a delay.
+        void FrameIn(Mirror m, Bitmap b)
+        {
+            bool post = false;
+            lock (frameLock)
+            {
+                if (m != mirror) { b.Dispose(); return; }
+                if (incoming != null) incoming.Dispose();
+                incoming = b;
+                if (!framePosted) { framePosted = true; post = true; }
+            }
+            if (!post) return;
+            try { BeginInvoke((MethodInvoker)ShowFrame); }
+            catch { lock (frameLock) framePosted = false; }
+        }
+
+        void ShowFrame()
+        {
+            Bitmap b;
+            lock (frameLock) { b = incoming; incoming = null; framePosted = false; }
+            if (b == null || IsDisposed) { if (b != null) b.Dispose(); return; }
+            if (mirror == null) { b.Dispose(); return; }
+            if (shown != null) shown.Dispose();
+            shown = b;
+            float a = (float)b.Width / b.Height;
+            if (!live || Math.Abs(a - aspect) / aspect > 0.03f)
+            {
+                // First picture, or the phone rotated: fit the frame to it.
+                if (!live) Program.Log("mirror: first frame " + b.Width + "x" + b.Height + " from " + mirror.DeviceName);
+                live = true;
+                aspect = a;
+                s.LastAspect = a;
+                status = "";
+                Rebuild();
+                return;
+            }
+            if (WindowState != FormWindowState.Minimized) Invalidate(layout.Screen);
+        }
+
+        void MirrorEnded(Mirror m, string why)
+        {
+            mirror = null;
+            live = false;
+            touching = false;
+            serial = m.Serial;
+            ClearFrames();
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate { m.Stop(); });   // puts phone settings back
+            if (why != null)
+            {
+                lastExit = DateTime.Now;
+                SetStatus(why);
+            }
+        }
+
+        void ClearFrames()
+        {
+            lock (frameLock)
+            {
+                if (incoming != null) { incoming.Dispose(); incoming = null; }
+            }
+            if (shown != null) { shown.Dispose(); shown = null; }
+        }
+
+        void TickMirror()
+        {
+            // Not connected: try again every few seconds if asked to.
+            if (mirror == null && s.AutoReconnect && lastExit != DateTime.MinValue && (DateTime.Now - lastExit).TotalSeconds > 3
+                && WindowState != FormWindowState.Minimized)
+            {
+                lastExit = DateTime.MinValue;
+                StartPhone(true);
+            }
+        }
+
+        bool OnPhone(Point p) { return mirror != null && live && !blank && layout.Screen.Contains(p); }
+
+        void SendTouch(int action, Point p)
+        {
+            Rectangle r = layout.Screen;
+            if (mirror == null || r.Width <= 0 || r.Height <= 0) return;
+            mirror.Touch(action, (p.X - r.X + 0.5) / r.Width, (p.Y - r.Y + 0.5) / r.Height);
+        }
+
+        // Click and drag on the phone picture to tap and swipe. Back and middle mouse buttons are Back and Home.
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (!OnPhone(e.Location)) return;
+            if (e.Button == MouseButtons.XButton1) { mirror.Key(4); return; }
+            if (e.Button == MouseButtons.Middle) { mirror.Key(3); return; }
+            if (e.Button != MouseButtons.Left) return;
+            touching = true;
+            Capture = true;
+            SendTouch(0, e.Location);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (touching) SendTouch(2, e.Location);
+            else Cursor = OnPhone(e.Location) ? Cursors.Hand : Cursors.Default;
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (!touching || e.Button != MouseButtons.Left) return;
+            touching = false;
+            Capture = false;
+            SendTouch(1, e.Location);
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (touching && !Capture) { touching = false; SendTouch(1, PointToClient(Cursor.Position)); }
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -4065,8 +4699,9 @@ namespace DemoStage
             Size c = ClientSize;
             if (c.Width < 10 || c.Height < 10) return;
             Bitmap old = cache;
-            cache = Renderer.Render(c.Width, c.Height, s, aspect, status, blank, false, out layout);
+            cache = Renderer.Render(c.Width, c.Height, s, aspect, live && !blank ? "" : status, blank, false, out layout);
             if (old != null) old.Dispose();
+            if (mirror != null) mirror.SetBox(layout.Screen.Width, layout.Screen.Height);
             UpdateTarget();
             Invalidate();
         }
@@ -4103,6 +4738,7 @@ namespace DemoStage
                 SetStatus(WaitingText());
                 return;
             }
+            if (BuiltIn) { StartMirror(quiet); return; }
             if (!quiet) SetStatus("Connecting to phone...");
 
             string args = "--pause-on-exit=false --window-title=" + title + " --window-borderless"
@@ -4504,6 +5140,7 @@ namespace DemoStage
         {
             GuardF11();
             if (s.Source == 1) { TickAdopt(); return; }
+            if (BuiltIn) { TickMirror(); return; }
             if (proc == null)
             {
                 // scrcpy is not running: try again every few seconds if asked to.
@@ -4668,6 +5305,23 @@ namespace DemoStage
         // Otherwise the wait runs on a worker thread and `after` runs on the UI thread when scrcpy is gone.
         void StopPhone(bool sync, MethodInvoker after)
         {
+            Mirror m = mirror;
+            if (m != null)
+            {
+                mirror = null;
+                live = false;
+                touching = false;
+                ClearFrames();
+                Invalidate();
+                if (sync) { m.Stop(); if (after != null) after(); return; }
+                // The next connection waits until this one has put the phone's settings back.
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                {
+                    m.Stop();
+                    try { BeginInvoke((MethodInvoker)delegate { if (after != null) after(); }); } catch { }
+                });
+                return;
+            }
             Process p = proc;
             proc = null;
             IntPtr h = phone;
@@ -4736,6 +5390,41 @@ namespace DemoStage
                 using (Bitmap b = Renderer.Render(int.Parse(args[2]), int.Parse(args[3]), s, s.LastAspect, "Connecting to phone...", args.Length >= 6 && args[5] == "blank", args.Length >= 6 && args[5] == "preview", out L))
                     b.Save(args[1], ImageFormat.Png);
                 return 0;
+            }
+
+            // Test hook: DemoStage.exe --mirror-test out.png [width height]
+            // Connects with built-in mirroring, saves the first phone picture, and prints what happened.
+            if (args.Length >= 2 && args[0] == "--mirror-test")
+            {
+                Paths.Ensure();
+                Settings ms = new Settings();
+                ms.Load(Paths.SettingsFile);
+                ms.StayAwake = false;
+                ms.ShowTouches = false;
+                Mirror m = new Mirror(ms, "", args.Length >= 4 ? int.Parse(args[2]) : 540, args.Length >= 4 ? int.Parse(args[3]) : 1200);
+                System.Threading.ManualResetEvent done = new System.Threading.ManualResetEvent(false);
+                string result = "timed out after 30 s";
+                int count = 0;
+                DateTime t0 = DateTime.Now;
+                m.OnStatus = delegate(string t) { Console.WriteLine("status: " + t.Replace("\n", " ")); };
+                m.OnEnded = delegate(string why) { if (why != null) result = "ended: " + why.Replace("\n", " "); done.Set(); };
+                m.OnFrame = delegate(Bitmap b)
+                {
+                    count++;
+                    if (count == 1) { b.Save(args[1], ImageFormat.Png); Console.WriteLine("first frame " + b.Width + "x" + b.Height + " after " + (DateTime.Now - t0).TotalMilliseconds.ToString("0") + " ms"); done.Set(); }
+                    b.Dispose();
+                };
+                m.Start();
+                done.WaitOne(30000);
+                if (count > 0 && !result.StartsWith("ended"))
+                {
+                    m.Touch(0, 0.5, 0.5); m.Touch(1, 0.5, 0.5);   // a tap in the middle, to check input reaches the phone
+                    System.Threading.Thread.Sleep(5000);
+                    result = "ok, " + count + " frames from " + m.DeviceName;
+                }
+                m.Stop();
+                Console.WriteLine(result);
+                return result.StartsWith("ok") ? 0 : 1;
             }
 
             // Test hook: DemoStage.exe --picker #4A5868   (opens the color picker on its own)
