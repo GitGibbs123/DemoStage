@@ -6,21 +6,30 @@ Put your phone's live screen inside a clean phone frame on a branded background,
 
 The phone screen in the pictures on this page is a made-up sample app. Everything around it is DemoStage.
 
-DemoStage is a small Windows launcher and presentation stage. It does not mirror the phone itself: it wraps a stock mirroring window (scrcpy for Android, UxPlay for iPhone) and places it in a frame with your logo, your customer's logo, a background and an optional caption.
+DemoStage is a small Windows launcher and presentation stage. Android mirroring is built in: DemoStage runs its own small helper on the phone over USB debugging and draws the phone's screen straight into the frame, with your logo, your customer's logo, a background and an optional caption. Nothing is installed on the phone. iPhone mirroring still uses UxPlay's window.
 
 This is a personal project. No support is guaranteed.
 
 ## Install
 
 1. **Download DemoStage.** Get `DemoStage-1.0.zip` from the [latest release](https://github.com/GitGibbs123/DemoStage/releases/latest) and unzip it anywhere, such as Documents.
-2. **Get scrcpy (required, for Android).** Download the Windows zip from the [scrcpy releases page](https://github.com/Genymobile/scrcpy/releases) and unzip it into the DemoStage folder, or anywhere on your `PATH`.
-3. **Run `DemoStage.exe`.** The exe is not code-signed, so the first time Windows may show "Windows protected your PC". Click **More info**, then **Run anyway**.
+2. **Run `DemoStage.exe`.** The exe is not code-signed, so the first time Windows may show "Windows protected your PC". Click **More info**, then **Run anyway**.
 
-On launch DemoStage looks for scrcpy in its own folder, then on `PATH`. If it is missing, the launcher says so and links to the download page.
+Android mirroring needs only adb, Google's Android USB tool. DemoStage uses one it finds (its own folder, the Android SDK, `PATH`, or a scrcpy folder) and otherwise downloads Google's platform-tools once (about 7 MB) into `%APPDATA%\DemoStage`.
+
+scrcpy is optional. To use it instead of built-in mirroring, unzip it into the DemoStage folder and pick **scrcpy** under More options, Mirroring.
+
+### Built-in mirroring
+
+- The phone sends pictures at exactly the size the stage draws them, so there is no scaling blur and no separate window to line up.
+- Click and drag on the phone picture to tap and swipe. The mouse back button is Back and the middle button is Home.
+- Recording video and extra scrcpy options need scrcpy for now.
 
 ### Build from source
 
-There is nothing to install. Clone the repo and double-click `build.cmd`: it compiles `DemoStage.cs` with the C# compiler that ships with Windows and starts `DemoStage.exe`.
+There is nothing to install. Clone the repo and double-click `build.cmd`: it compiles `DemoStage.cs` with the C# compiler that ships with Windows, embeds `server\demostage-server.jar` (the part that runs on the phone) and starts `DemoStage.exe`.
+
+The phone part is Java in `server/src`. GitHub Actions builds it into `server/demostage-server.jar` and commits the jar whenever that source changes, so a Windows build never needs Java or the Android SDK.
 
 ### iPhone (optional)
 
@@ -88,9 +97,9 @@ Settings, saved looks and imported logos live in `%APPDATA%\DemoStage`. Nothing 
 
 ## Built on
 
-DemoStage is a wrapper. The mirroring is done by these projects, which are **not included** and must be installed separately:
+Built-in Android mirroring uses adb from Google's Android platform-tools, downloaded on first use. Optional mirroring apps, **not included**:
 
-- [scrcpy](https://github.com/Genymobile/scrcpy) by Genymobile, licensed under Apache 2.0. Used for Android.
+- [scrcpy](https://github.com/Genymobile/scrcpy) by Genymobile, licensed under Apache 2.0. Optional for Android.
 - [UxPlay](https://github.com/FDH2/UxPlay), licensed under GPL-3.0. Used for iPhone, through the [uxplay-windows](https://github.com/leapbtw/uxplay-windows) build.
 
 DemoStage starts them as separate programs and does not modify or redistribute them.

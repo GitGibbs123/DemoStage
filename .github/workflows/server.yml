@@ -1,0 +1,36 @@
+name: Phone server
+
+# Builds the part of DemoStage that runs on the phone (server/src) into server/demostage-server.jar
+# and commits it, so Windows builds (build.cmd) never need Java or the Android SDK.
+on:
+  push:
+    paths:
+      - 'server/src/**'
+      - 'server/build.sh'
+      - '.github/workflows/server.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build phone server
+        run: server/build.sh
+      - name: Commit the jar if it changed
+        run: |
+          if git diff --quiet -- server/demostage-server.jar && git ls-files --error-unmatch server/demostage-server.jar >/dev/null 2>&1; then
+            echo "jar unchanged"; exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898699+github-actions[bot]@users.noreply.github.com"
+          git add server/demostage-server.jar
+          git commit -m "Build phone server jar"
+          git push
