@@ -1,0 +1,63 @@
+name: Build
+
+# Compiles DemoStage.cs exactly as build.cmd does, with the C# compiler that ships
+# with Windows, so a change that breaks the build is caught before it is merged.
+# Pushing a tag like v1.1 also builds the release zip and attaches it to that release.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile with the built-in csc.exe
+        shell: cmd
+        run: >
+          "%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /optimize+
+          /win32icon:app.ico /r:System.Windows.Forms.dll /r:System.Drawing.dll
+          /out:DemoStage.exe DemoStage.cs
+
+      - name: Package the zip
+        id: pkg
+        shell: pwsh
+        run: |
+          $m = Select-String -Path DemoStage.cs -Pattern 'const string Version = "([^"]+)"'
+          $version = $m.Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match Program.Version $version in DemoStage.cs"
+          }
+          $dir = "DemoStage-$version"
+          New-Item -ItemType Directory -Path "$dir/samples" | Out-Null
+          Copy-Item DemoStage.exe, LICENSE, README.md $dir
+          Copy-Item samples/* "$dir/samples"
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+          "name=$dir" >> $env:GITHUB_OUTPUT
+
+      - name: Keep the zip as a build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.name }}
+          path: ${{ steps.pkg.outputs.name }}.zip
+
+      - name: Attach the zip to the release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = "${{ steps.pkg.outputs.name }}.zip"
+          gh release view $env:GITHUB_REF_NAME *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:GITHUB_REF_NAME --title "DemoStage $($env:GITHUB_REF_NAME.TrimStart('v'))" --generate-notes
+          }
+          gh release upload $env:GITHUB_REF_NAME $zip --clobber

@@ -22,6 +22,8 @@ On launch DemoStage looks for scrcpy in its own folder, then on `PATH`. If it is
 
 There is nothing to install. Clone the repo and double-click `build.cmd`: it compiles `DemoStage.cs` with the C# compiler that ships with Windows and starts `DemoStage.exe`.
 
+Every push and pull request is also built on GitHub with the same command (see `.github/workflows/build.yml`). To make a release, set `Version` in `DemoStage.cs`, then push a matching tag such as `v1.1`: the zip is built and attached to that release automatically.
+
 ### iPhone (optional)
 
 iPhone mirroring uses AirPlay and needs [UxPlay](https://github.com/FDH2/UxPlay). On Windows, install the [uxplay-windows](https://github.com/leapbtw/uxplay-windows/releases) build and run it once. DemoStage looks for it in its own folder, on `PATH`, and in the usual install folders. Without it, the iPhone choice is hidden.
