@@ -71,6 +71,14 @@ Ctrl+Alt+P hides the phone behind your logo, for the moments when something priv
 
 ![The stage with the phone blanked: the phone screen is dark and shows your logo on a white plate](docs/stage-blank.png)
 
+### Showing touches
+
+For a room or a projector, DemoStage can draw where you touch the phone: a large ring under each finger, a short trail when you swipe, and a ripple when you lift. Pick **Touches: big rings** under Android options in **More options**, or switch it live from **Touches** in the stage's right-click menu.
+
+![Three moments on the stage with big rings on: a finger holding a checklist item, a swipe with its trail, and the ripple left by a tap](docs/touches.png)
+
+The rings come from the phone's touch screen over the same USB or Wi-Fi debugging link scrcpy uses, so nothing is installed on the phone. Mouse clicks on the phone picture get rings too. **Touches: small dots** uses Android's own Show taps dots instead. The rings are drawn on the PC, so they appear in a screen share but not in a scrcpy recording.
+
 ### Keys on the stage
 
 | Key | Action |
